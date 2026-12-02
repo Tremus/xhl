@@ -1943,7 +1943,10 @@ xfont_outline(const XFont* f, const XFontInstance* inst, uint16_t glyph, void* m
 // the running sums of all of them advance together in one vector.
 
 #ifndef XFONT__OVERSAMPLE // Define it before including this file to try another value (1 turns oversampling off)
-#define XFONT__OVERSAMPLE 4
+#define XFONT__OVERSAMPLE 4 // Cell rows per pixel row
+#endif
+#ifndef XFONT__OVERSAMPLE_X // Cell columns per pixel (subpixel in LCD mode). Accumulation is exact along a row already
+#define XFONT__OVERSAMPLE_X 4
 #endif
 
 // Quadratics are split until no piece strays more than this from the curve, in pixels (subpixels across in LCD mode)
@@ -1999,7 +2002,7 @@ size_t xfont_raster_mem_size(XFontBitmapBox box, XFontRasterMode mode)
     // Accumulators, one per cell: each row has 2 more, for edges on the right edge. Then one row of coverage per
     // subpixel, with 2 zeros each side for the LCD filter, and one of bytes. 8 for alignment
     const size_t sub   = (size_t)box.width * ((mode & 3) != XFONT_RASTER_GREY ? 3 : 1);
-    const size_t cells = (sub * XFONT__OVERSAMPLE + 2) * (size_t)box.height * XFONT__OVERSAMPLE;
+    const size_t cells = (sub * XFONT__OVERSAMPLE_X + 2) * (size_t)box.height * XFONT__OVERSAMPLE;
     return 8 + sizeof(float) * (cells + sub + 4) + sub;
 }
 
@@ -2026,16 +2029,17 @@ XFontStatus xfont_raster(
 
     // Raster coordinates are cells: across from the box's left edge, down from its top
     const int   os   = XFONT__OVERSAMPLE;
+    const int   osx  = XFONT__OVERSAMPLE_X;
     const int   sw   = box.width * channels; // Subpixels across (pixels in grey mode)
-    const int   w    = sw * os;
+    const int   w    = sw * osx;
     const int   h    = box.height * os;
     const int   rs   = w + 2;
     float*      acc  = (float*)((uint8_t*)mem + ((8 - ((uintptr_t)mem & 7)) & 7));
     float*      cov  = acc + (size_t)rs * h + 2; // cov[-2] to cov[sw + 1], the ends stay 0
     uint8_t*    sub8 = (uint8_t*)(cov + sw + 2); // LCD: a row of filtered subpixels as bytes
-    const float sx   = scale * (float)(channels * os);
+    const float sx   = scale * (float)(channels * osx);
     const float sy   = scale * (float)os;
-    const float ox   = (x_offset - (float)box.left) * (float)(channels * os);
+    const float ox   = (x_offset - (float)box.left) * (float)(channels * osx);
     const float oy   = (float)(box.top * os);
     memset(acc, 0, sizeof(float) * (size_t)rs * h);
     cov[-2] = cov[-1] = cov[sw] = cov[sw + 1] = 0;
@@ -2055,7 +2059,8 @@ XFontStatus xfont_raster(
             const float       ddx = ax - 2 * bx + cx, ddy = ay - 2 * by + cy;
 
             // A quadratic strays at most |a - 2b + c| / 4 from its chord, and n equal steps of t divide that by n^2
-            const float nf = ceilf(sqrtf(sqrtf(ddx * ddx + ddy * ddy) / (4 * XFONT__FLATNESS * (float)os)));
+            // Straight lines (control point halfway) need no sqrt
+            const float nf = (ddx == 0 && ddy == 0) ? 1 : ceilf(sqrtf(sqrtf(ddx * ddx / (float)(osx * osx) + ddy * ddy / (float)(os * os)) / (4 * XFONT__FLATNESS)));
             const int   n  = nf >= 1 ? (nf <= 64 ? (int)nf : 64) : 1; // NaN gives 1
             float       x0 = ax, y0 = ay;
             for (int i = 1; i <= n; i++)
@@ -2074,12 +2079,14 @@ XFontStatus xfont_raster(
                     {
                         const float dxdy = (lx1 - lx0) / (ly1 - ly0);
                         const int   r1   = (int)ceilf(yb);
+                        float ra = ya, xcur = lx0 + (ya - ly0) * dxdy; // x at the top of this row, stepped per row
                         for (int r = (int)ya; r < r1; r++)
                         {
-                            const float ra = (float)r > ya ? (float)r : ya;
                             const float rb = (float)(r + 1) < yb ? (float)(r + 1) : yb;
-                            const float d  = (rb - ra) * dir; // Signed height in this row
-                            float       xa = lx0 + (ra - ly0) * dxdy, xb = lx0 + (rb - ly0) * dxdy;
+                            const float dh = rb - ra;
+                            const float d  = dh * dir; // Signed height in this row
+                            float       xa = xcur, xb = xcur + dh * dxdy;
+                            xcur = xb, ra = rb;
                             // Clamping x loses nothing: left of the box, all of the height goes to the first pixel;
                             // right of it, to the accumulators past the last. NaN becomes 0
                             xa = xa > 0 ? (xa < (float)w ? xa : (float)w) : 0;
@@ -2130,7 +2137,7 @@ XFontStatus xfont_raster(
         {8 / 256.0f, 77 / 256.0f, 86 / 256.0f, 77 / 256.0f, 8 / 256.0f},
     };
     const float* lcd_filter = FILTERS[(mode & XFONT_RASTER_FIR5) ? 1 : 0];
-    const float  cell_area  = 1.0f / (float)(os * os);
+    const float  cell_area  = 1.0f / (float)(osx * os);
     for (int r = 0; r < box.height; r++)
     {
         // The pixel row's os cell rows are independent running sums, side by side in memory, so the j loops
@@ -2141,10 +2148,10 @@ XFontStatus xfont_raster(
             for (int x = 0; x < sw; x++)
             {
                 float c[XFONT__OVERSAMPLE] = {0};
-                for (int i = 0; i < os; i++)
+                for (int i = 0; i < XFONT__OVERSAMPLE_X; i++)
                     for (int j = 0; j < XFONT__OVERSAMPLE; j++)
                     {
-                        sum[j]        += a[(x * os + i) * os + j];
+                        sum[j]        += a[(x * XFONT__OVERSAMPLE_X + i) * XFONT__OVERSAMPLE + j];
                         const float v  = fabsf(sum[j]);
                         c[j]          += v < 1 ? v : 1;
                     }
