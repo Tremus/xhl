@@ -24,8 +24,9 @@
 // end as exact 2.14 values. Deltas and advances aren't rounded.
 //
 // Performance: InterVariable.ttf at 13 px, weight 500, Windows, Release, one pinned core (median of 15 batches, hot
-// caches; deprecating_freetype/font_bench). Unhinted, light LCD filter, as XVG draws. "Layout" is decode, cmap,
-// advances and wrapping of a 625-glyph paragraph. "Raster" is per glyph, over the paragraph's 44 distinct glyphs.
+// caches, one benchmark running all three libraries on the same glyphs). Unhinted, light LCD filter, as XVG draws.
+// "Layout" is decode, cmap, advances and wrapping of a 625-glyph paragraph. "Raster" is per glyph, over the
+// paragraph's 44 distinct glyphs.
 // stb_truetype has no variable fonts (default instance only), no LCD and no hinting, and mallocs inside every raster.
 //
 //                         FreeType 2.14   stb_truetype   xfont
@@ -1921,7 +1922,9 @@ xfont_outline(const XFont* f, const XFontInstance* inst, uint16_t glyph, void* m
     return XFONT_OK;
 }
 
-// ---- Rasterising ----
+/*~*~*~*~*~*
+ ~ Raster ~
+ *~*~*~*~*~*/
 //
 // Signed area accumulation (as in font-rs and stb_truetype v2). Each edge adds, to every cell row it crosses, the
 // area it covers in its own cells and its height to every cell to its right, as differences into one float per cell.
@@ -1939,7 +1942,7 @@ xfont_outline(const XFont* f, const XFontInstance* inst, uint16_t glyph, void* m
 // The accumulators of a pixel row's XFONT__OVERSAMPLE cell rows are interleaved: cell (x, j) is at x * os + j, so
 // the running sums of all of them advance together in one vector.
 
-#ifndef XFONT__OVERSAMPLE // Only set elsewhere for comparisons (slug_compare_os1)
+#ifndef XFONT__OVERSAMPLE // Define it before including this file to try another value (1 turns oversampling off)
 #define XFONT__OVERSAMPLE 4
 #endif
 
@@ -2186,7 +2189,9 @@ XFontStatus xfont_raster(
     return XFONT_OK;
 }
 
-// ---- Hinting ----
+/*~*~*~*~*~*~
+ ~ Hinting ~
+ *~*~*~*~*~*~*/
 
 // The highest y of the outline's points (top != 0), or the lowest. Font units. Control points included, as autofit
 // does: the hinted control then lands exactly on the snapped height, and the curve within it
