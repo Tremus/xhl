@@ -319,6 +319,10 @@ void xfont_hint(
 
 #include <math.h>
 #include <string.h>
+#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+#include <xmmintrin.h>
+#define XFONT__SSE 1
+#endif
 
 static inline uint16_t xfont__u16(const uint8_t* p) { return (uint16_t)(p[0] << 8 | p[1]); }
 static inline int16_t  xfont__s16(const uint8_t* p) { return (int16_t)xfont__u16(p); }
@@ -2043,13 +2047,23 @@ XFontStatus xfont_raster(
     const float oy   = (float)(box.top * os);
     memset(acc, 0, sizeof(float) * (size_t)rs * h);
     cov[-2] = cov[-1] = cov[sw] = cov[sw + 1] = 0;
+#ifdef XFONT__SSE
+    // Denormals can really mess up our performance here
+    const unsigned csr = _mm_getcsr();
+    _mm_setcsr(csr | 0x8040);
+#endif
 
     for (int c = 0; c < ol->num_contours; c++)
     {
         const int s = c ? ol->contour_end[c - 1] + 1 : 0;
         const int e = ol->contour_end[c];
         if (e >= ol->num_points || e < s || ((e - s) & 1))
+        {
+#ifdef XFONT__SSE
+            _mm_setcsr(csr);
+#endif
             return XFONT_ERR_BAD_GLYPH;
+        }
         for (int k = s; k + 2 <= e; k += 2)
         {
             const XFontPoint* p  = ol->points + k;
@@ -2193,6 +2207,9 @@ XFontStatus xfont_raster(
                 out[x]  = (uint8_t)(v * 255 + 0.5f);
             }
     }
+#ifdef XFONT__SSE
+    _mm_setcsr(csr);
+#endif
     return XFONT_OK;
 }
 
