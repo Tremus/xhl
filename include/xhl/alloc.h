@@ -238,7 +238,7 @@ void xvalloc_info(size_t* _valloc_granularity, size_t* _page_size)
 }
 
 // end _WIN32
-#elif defined(__APPLE__) || defined(__linux__)
+#elif defined(__APPLE__) || defined(__linux__) || defined(__EMSCRIPTEN__)
 
 #include <sys/mman.h>
 #include <unistd.h>
@@ -247,7 +247,7 @@ void* xvalloc(void* hint, size_t size)
 {
     void* ptr = mmap(hint, size, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
 #ifndef NDEBUG
-    xalloc_assert((size_t)ptr != 0xffffffffffffffff);
+    xalloc_assert(ptr != MAP_FAILED);
     xalloc_lock();
     g_num_xvallocs++;
     xalloc_unlock();
@@ -281,7 +281,7 @@ void xvalloc_info(size_t* _valloc_granularity, size_t* _page_size)
         *_page_size = page_size;
 }
 
-// end __APPLE__ || __linux__
+// end __APPLE__ || __linux__ || __EMSCRIPTEN__
 #else
 #error "Unknown platform"
 #endif

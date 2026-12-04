@@ -263,6 +263,7 @@ bool xfiles_move(const char* from, const char* to, XFilesMoveFlags flags);
 // Win: Recycle Bin /
 // OSX: Trash /
 // Linux: freedesktop.org Trash. ~/.local/share/Trash, or .Trash-$uid at the top of the drive for other drives
+// Web: no trash, the file or empty folder is deleted
 bool xfiles_trash(const char* path);
 // No bins. File is deleted and is likely unrecoverable
 bool xfiles_delete(const char* path);
@@ -270,6 +271,7 @@ bool xfiles_delete(const char* path);
 // Win: File Explorer /
 // OSX: Finder /
 // Linux: xdg-open. Returns true if xdg-open was started, even if it then fails
+// Web: returns false
 // NOTE: this is a blocking call
 bool xfiles_open_file_explorer(const char* path);
 // Opens OS file browsing app with path selected
@@ -277,6 +279,7 @@ bool xfiles_open_file_explorer(const char* path);
 // OSX: Finder /
 // Linux: org.freedesktop.FileManager1.ShowItems over D-Bus. If the file manager doesn't support it, opens the parent
 // folder with xdg-open
+// Web: returns false
 // NOTE: this is a blocking call
 bool xfiles_select_in_file_explorer(const char* path);
 
@@ -285,6 +288,7 @@ typedef enum XFilesUserDirectory
     // Windows: {letter}:\\Users\\{username}
     // macOS: /Users/{username}
     // Linux: $HOME, usually /home/{username}
+    // Web: $HOME, which Emscripten sets to /home/web_user. Other folders are [HOME]/.local/share, [HOME]/Desktop etc.
     XFILES_USER_DIRECTORY_HOME,
     // Windows: [HOME]\\AppData\\Roaming
     // macOS: [HOME]/Library/Application\ Support
@@ -417,6 +421,7 @@ typedef void (*XFilesWatchCallback)(const XFilesWatchEvent* event, void* udata);
 typedef struct XFilesWatchContext XFilesWatchContext;
 
 // Sets up an event queue for file change notifications
+// Web: returns NULL. Nothing outside the page can change the virtual filesystem
 XFilesWatchContext* xfiles_watch_create(const char* path, void* udata, XFilesWatchCallback cb);
 // Process all events in the queue
 void xfiles_watch_flush(XFilesWatchContext* ctx);
@@ -1287,7 +1292,7 @@ void xfiles_watch_destroy(XFilesWatchContext* _ctx)
 
 #endif // _WIN32
 
-#if defined(__APPLE__) || defined(__linux__)
+#if defined(__APPLE__) || defined(__linux__) || defined(__EMSCRIPTEN__)
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -1640,7 +1645,7 @@ void xfiles_list(const char* path, void* data, xfiles_list_callback_t* callback)
     if (dir)
         closedir(dir);
 }
-#endif // __APPLE__ || __linux__
+#endif // __APPLE__ || __linux__ || __EMSCRIPTEN__
 
 #ifdef __APPLE__
 // File watching using FSEvents. Requires macOS 10.7+
@@ -3106,6 +3111,118 @@ void xfiles_watch_destroy(XFilesWatchContext* _ctx)
 }
 
 #endif // __linux__
+
+#ifdef __EMSCRIPTEN__
+// The web has a virtual filesystem (MEMFS/IDBFS) with no other processes, no file browser and no trash. Nothing outside
+// the page can change files, so there is nothing to watch
+
+// rename() always replaces 'to', so check for it first. Not atomic, but nothing else can touch the virtual FS
+bool xfiles_move(const char* from, const char* to, XFilesMoveFlags flags)
+{
+    if (!(flags & XFILES_MOVE_OVERWRITE))
+    {
+        int exists = access(to, F_OK);
+        if (exists == 0)
+        {
+            errno = EEXIST;
+            return false;
+        }
+    }
+    return rename(from, to) == 0;
+}
+
+XFilesMetadata xfiles_get_metadata(const char* path)
+{
+    XFilesMetadata meta = {0};
+
+    if (path == NULL || path[0] == '\0')
+    {
+        meta.last_error = -1;
+        return meta;
+    }
+
+    struct stat st;
+    // lstat so symlinks are reported as symlinks
+    if (lstat(path, &st) != 0)
+    {
+        meta.last_error = (int32_t)errno;
+        return meta;
+    }
+
+    meta.size_bytes            = (uint64_t)st.st_size;
+    meta.modification_time_ns  = _xfiles_timespec_ns(st.st_mtim);
+    meta.access_time_ns        = _xfiles_timespec_ns(st.st_atim);
+    meta.status_change_time_ns = _xfiles_timespec_ns(st.st_ctim);
+    meta.file_index            = st.st_ino;
+    meta.num_links             = st.st_nlink;
+    meta.volume_serial_number  = (uint32_t)st.st_dev;
+
+    meta._st_mode    = st.st_mode;
+    meta._st_blksize = st.st_blksize;
+    meta._st_blocks  = st.st_blocks;
+
+    meta.type = _xfiles_metadata_type(st.st_mode);
+
+    const char* name   = xfiles_get_name(path);
+    meta.is_readonly   = (st.st_mode & 0222) == 0;
+    meta.is_hidden     = (name ? name : path)[0] == '.';
+    meta.is_executable = (st.st_mode & 0111) != 0;
+    meta.is_symlink    = S_ISLNK(st.st_mode) ? true : false;
+
+    return meta;
+}
+
+// No trash on the web
+bool xfiles_trash(const char* path)
+{
+    int ret = unlink(path);
+    if (ret != 0 && errno == EISDIR)
+        ret = rmdir(path);
+    return ret == 0;
+}
+
+bool xfiles_open_file_explorer(const char* path) { return false; }
+bool xfiles_select_in_file_explorer(const char* path) { return false; }
+
+// Emscripten sets $HOME to /home/web_user. Every other folder is a fixed path inside it
+int xfiles_get_user_directory(char* out, size_t outlen, XFilesUserDirectory loc)
+{
+    static const char* PATHS[] = {
+        "",              // XFILES_USER_DIRECTORY_HOME
+        "/.local/share", // XFILES_USER_DIRECTORY_APPDATA
+        "/Desktop",      // XFILES_USER_DIRECTORY_DESKTOP
+        "/Documents",    // XFILES_USER_DIRECTORY_DOCUMENTS
+        "/Downloads",    // XFILES_USER_DIRECTORY_DOWNLOADS
+        "/Music",        // XFILES_USER_DIRECTORY_MUSIC
+        "/Pictures",     // XFILES_USER_DIRECTORY_PICTURES
+        "/Videos",       // XFILES_USER_DIRECTORY_VIDEOS
+    };
+    _Static_assert(XFILES_ARRLEN(PATHS) == XFILES_USER_DIRECTORY_COUNT, "");
+
+    if (loc < 0)
+        loc = (XFilesUserDirectory)0;
+    if (loc >= XFILES_USER_DIRECTORY_COUNT)
+        loc = (XFilesUserDirectory)(XFILES_USER_DIRECTORY_COUNT - 1);
+
+    const char* home = getenv("HOME");
+    if (home == NULL || home[0] != '/')
+        home = "/home/web_user";
+
+    int num = snprintf(out, outlen, "%s%s", home, PATHS[loc]);
+    if (num < 0 || (size_t)num >= outlen)
+    {
+        if (outlen)
+            out[0] = '\0';
+        return 0;
+    }
+    return num;
+}
+
+XFilesWatchContext* xfiles_watch_create(const char* path, void* udata, XFilesWatchCallback cb) { return NULL; }
+void                xfiles_watch_flush(XFilesWatchContext* ctx) {}
+void                xfiles_watch_destroy(XFilesWatchContext* ctx) {}
+
+#endif // __EMSCRIPTEN__
 
 void xfiles_free(void* data) { XFILES_FREE(data); }
 
