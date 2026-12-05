@@ -1,4 +1,5 @@
 #pragma once
+#include <stdio.h>
 #include <string.h>
 // Experimenting with a rewrite of array.h
 
@@ -50,7 +51,11 @@ static void xarray_grow(void** arr, size_t stride, size_t nextcap)
         head->length = 0;
 
     head++;
+#ifdef __EMSCRIPTEN__ // 32bit platform
+    XARR_ASSERT((size_t)(head) % 8 == 0);
+#else
     XARR_ASSERT((size_t)(head) % 16 == 0);
+#endif
     *arr = head;
 }
 

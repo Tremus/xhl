@@ -8,6 +8,12 @@ static int _xdebug_break_helper = 0;
 
 #ifdef _WIN32
 #define xdebugbreak() __debugbreak()
+#elif defined(__EMSCRIPTEN__)
+// wasm has no debugger trap, we are doomed to log debugging.
+// stdio doesn't work on AudioWorklet. emscripten_errf writes to console.error which works in AudioWorklet
+#include <emscripten/console.h>
+#include <stdlib.h>
+#define xdebugbreak() (emscripten_errf("xdebugbreak: %s:%d", __FILE__, __LINE__), abort())
 #else
 #define xdebugbreak() __builtin_debugtrap()
 #endif
