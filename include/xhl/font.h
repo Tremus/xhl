@@ -8,50 +8,149 @@
  * the Apache License 2.0 (https://github.com/raphlinus/font-rs/blob/master/LICENSE). Its terms likely also apply to the
  * rasteriser, so keep this notice and include the Apache 2.0 licence when redistributing. The same technique is
  * used by stb_truetype v2's rasteriser.
+ *
+ * TrueType font loading & rasterising
+ * All strings are assumed to be UTF8. Nothing here allocates or touches global state
+ *
+ * FEATURES:
+ * - TrueType outlines ('glyf', including composites)
+ * - cmap formats 4 & 12
+ * - Variable fonts (fvar, avar v1, HVAR, gvar)
+ * - Greyscale & LCD subpixel rasterising
+ * - Vertical only hinting of Latin blue zones
+ *
+ * NOT PLANNED:
+ * - Kerning
+ * - Horizontal hinting
+ * - CFF ('OTTO'), WOFF, and font collections ('ttcf')
+ *
+ * DESIGN:
+ * - XFont is a plain struct you own. xfont_init fills it from font data in memory and nothing touches it after that,
+ *   so you can share it between threads and plugin instances
+ * - XFontInstance holds everything derived from one set of axis values (eg. one weight, 100-900). Keep one per weight
+ * - Batch calls take N in, write N out into your buffers, and return an XFontResult
+ * - A codepoint the font has no glyph for maps to glyph 0. That's data, not an error
+ * - Everything is in unscaled font units. Multiply by size / units_per_em yourself
+ * - Variation maths follows the OpenType spec, in float. The only fixed point is where the spec demands it:
+ *   normalised axis coords end up as exact 2.14 values. Deltas & advances aren't rounded
+ *
+ * BUILDING:
+ * Simply #define XHL_FONT_IMPL in one of your build targets before including this header
+ * Link with -lm on Linux
+ *
+ * PERFORMANCE:
+ * InterVariable.ttf at 13px, weight 500, Windows, Release, one pinned core. Median of 15 batches with hot caches, with
+ * one benchmark running all three libraries on the same glyphs. Unhinted, light LCD filter, same as XVG draws.
+ * "Layout" is decoding, cmap, advances & wrapping a 625 glyph paragraph. "Raster" is per glyph, over that paragraph's
+ * 44 distinct glyphs. "4x4" is the default oversampling (XFONT__OVERSAMPLE), "1x1" turns it off.
+ * stb_truetype has no variable fonts (default instance only), no LCD, no hinting, and mallocs inside every raster call
+ *
+ *                         FreeType 2.14   stb_truetype   xfont 4x4      xfont 1x1
+ *   Init                  9.3 us          0.05 us        5.6 us         5.6 us
+ *   Layout, paragraph     27 us           7.1 us         7.4 us         7.3 us
+ *   Raster, grey          1.5 us          1.2 us         2.0 us         1.3 us
+ *   Raster, LCD           3.4 us          -              3.1 us         1.7 us
+ *   Lines of code         225k cmake      5.0k           2.5k
+ *                         114k custom SCU
  */
+
+// Example program: Print "Hello" as ASCII art
+#if 0
+#define XHL_FONT_IMPL
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <xhl/font.h>
+
+int main()
+{
+    // xfont reads the file in place, so it must stay alive as long as the XFont does
+    FILE* fp = fopen("/path/to/InterVariable.ttf", "rb");
+    if (!fp)
+        return 1;
+    fseek(fp, 0, SEEK_END);
+    long len = ftell(fp);
+    fseek(fp, 0, SEEK_SET);
+    void* data = malloc(len);
+    fread(data, 1, len, fp);
+    fclose(fp);
+
+    static XFont font; // ~9kb. Too big for some stacks
+    XFontStatus  status = xfont_init(&font, data, len, XFONT_SCRIPT_LATIN);
+    if (status < 0)
+    {
+        fprintf(stderr, "Failed to load font: %s\n", xfont_status_string(status));
+        return 1;
+    }
+
+    // Static fonts warn that they have no 'wght' axis. Harmless
+    XFontAxisValue weight = {XFONT_TAG('w', 'g', 'h', 't'), 600};
+    XFontInstance  inst;
+    xfont_instance_init(&font, &inst, &weight, 1);
+
+    const char* text = "Hello";
+    uint32_t    codepoints[16];
+    uint16_t    glyphs[16];
+    float       advances[16];
+    int         n = 0;
+    for (; text[n]; n++)
+        codepoints[n] = (uint8_t)text[n];
+    xfont_codepoints_to_glyphs(&font, codepoints, n, glyphs, 16);
+    xfont_advances(&font, &inst, glyphs, n, advances, 16);
+
+    // Allocate once, then reuse for every glyph
+    size_t outline_mem_len = xfont_outline_mem_size(&font);
+    void*  outline_mem     = malloc(outline_mem_len);
+
+    // Only uses 'outline_mem' during the call
+    XFontHints hints;
+    xfont_hints_init(&font, &inst, outline_mem, outline_mem_len, &hints);
+
+    const float    scale = 24.0f / font.units_per_em; // 24px
+    float          pen_x = 0;
+    static uint8_t pixels[64 * 64];
+    static uint8_t raster_working_memory[1 << 20];
+    for (int i = 0; i < n; i++)
+    {
+        XFontGlyphOutline outline;
+        status = xfont_outline(&font, &inst, glyphs[i], outline_mem, outline_mem_len, &outline);
+        if (status == XFONT_OK)
+        {
+            xfont_hint(&hints, scale, &outline, (XFontPoint*)outline.points, &outline); // Hint in place
+
+            // Subpixel positioning. The fraction goes to the rasteriser, the whole part is where you'd draw the bitmap
+            float          x_offset = pen_x - floorf(pen_x);
+            XFontBitmapBox box      = xfont_raster_box(&outline, scale, x_offset, XFONT_RASTER_GREY);
+            if (box.width <= 64 && box.height <= 64)
+                status = xfont_raster(
+                    &outline,
+                    scale,
+                    x_offset,
+                    XFONT_RASTER_GREY,
+                    box,
+                    pixels,
+                    64,
+                    raster_working_memory,
+                    sizeof(raster_working_memory));
+            for (int y = 0; status == XFONT_OK && y < box.height; y++)
+            {
+                for (int x = 0; x < box.width; x++)
+                    fputc(" .:-=+*#%@"[pixels[y * 64 + x] * 10 / 256], stderr);
+                fputc('\n', stderr);
+            }
+        }
+        pen_x += advances[i] * scale;
+    }
+
+    free(outline_mem);
+    free(data);
+    return 0;
+}
+#endif // Example program: Print "Hello" as ASCII art
+
 #ifndef XHL_FONT_H
 #define XHL_FONT_H
-// xfont: TrueType font loading and rasterising.
-//
-// Single header. Define XHL_FONT_IMPL in one .c file before including it.
-//
-// Supported:
-//  - TrueType outlines ('glyf', composites)
-//  - cmap formats 4 and 12
-//  - variable fonts with fvar + avar (v1) + HVAR + gvar.
-//  - Greyscale & LCD subpixel rasterising.
-//  - Vertical-only hinting of Latin blue zones.
-// Not planned:
-//  - kerning
-//  - horizontal hinting
-//  - CFF ('OTTO')
-//  - WOFF
-//  - collections ('ttcf').
-//
-// Design:
-// - XFont is a plain struct the caller owns. xfont_init fills it from font data in memory, and nothing changes it
-//   after that, so it can be shared between threads and plugin instances. No allocation, no global state.
-// - XFontInstance holds what's derived from one set of axis values (eg. one weight). The caller keeps one per weight.
-// - Batch calls: N in, N out, into the caller's buffers. They return an XFontResult.
-// - A codepoint the font has no glyph for maps to glyph 0. That's data, not an error.
-//
-// Units: everything is in font units, unscaled. The caller scales by size / units_per_em.
-// Variation maths follows the OpenType spec in float. The only fixed point is the spec's: normalised axis coordinates
-// end as exact 2.14 values. Deltas and advances aren't rounded.
-//
-// Performance: InterVariable.ttf at 13 px, weight 500, Windows, Release, one pinned core (median of 15 batches, hot
-// caches, one benchmark running all three libraries on the same glyphs). Unhinted, light LCD filter, as XVG draws.
-// "Layout" is decode, cmap, advances and wrapping of a 625-glyph paragraph. "Raster" is per glyph, over the
-// paragraph's 44 distinct glyphs.
-// stb_truetype has no variable fonts (default instance only), no LCD and no hinting, and mallocs inside every raster.
-//
-//                         FreeType 2.14   stb_truetype   xfont 4x4      xfont 1x1
-//   Init                  9.3 us          0.05 us        5.6 us         5.6 us
-//   Layout, paragraph     27 us           7.1 us         7.4 us         7.3 us
-//   Raster, grey          1.5 us          1.2 us         2.0 us         1.3 us
-//   Raster, LCD           3.4 us          -              3.1 us         1.7 us
-//   Lines of code         225k cmake      5.0k           (see bottom of file)
-//                         114k custom SCU
 
 #include <stddef.h>
 #include <stdint.h>
@@ -61,10 +160,10 @@
 enum
 {
     XFONT_MAX_AXES    = 16,
-    XFONT_MAX_REGIONS = 256, // Variation regions in HVAR. More fails xfont_init
+    XFONT_MAX_REGIONS = 256, // HVAR variation regions. xfont_init fails fonts with more
     XFONT_MAX_PAGES   = 16,  // cmap pages (256 glyph ids each) built by xfont_init
 
-    XFONT_MAX_COMPONENT_DEPTH = 8,       // Composite glyph nesting. Deeper fails xfont_outline
+    XFONT_MAX_COMPONENT_DEPTH = 8,       // Composite glyph nesting. xfont_outline fails anything deeper
     XFONT_MAX_OUTLINE_MEM     = 1 << 20, // xfont_init fails fonts whose maxp says outlines need more memory than this
 
     XFONT_MAX_RASTER_SIZE = 4096, // Bitmap width and height limit, in pixels
@@ -74,36 +173,36 @@ typedef enum XFontStatus
 {
     XFONT_OK = 0,
 
-    // Warnings (> 0): the call did its job
+    // Warnings (> 0). The call still did its job
     XFONT_WARN_PAGES_FULL = 1, // xfont_init: some requested cmap pages didn't fit. Their lookups are slower, not wrong
-    XFONT_WARN_UNKNOWN_AXIS,   // xfont_instance_init: a value's axis isn't in the font. It was ignored
+    XFONT_WARN_UNKNOWN_AXIS,   // xfont_instance_init: a value was for an axis the font doesn't have. It's ignored
     XFONT_WARN_AVAR2_IGNORED,  // xfont_init: avar version 2. Only its version 1 segment maps are applied
 
     // Errors (< 0)
-    XFONT_ERR_OUT_FULL         = -1, // Batch calls: the output buffer is smaller than the input. See XFontResult
-    XFONT_ERR_TRUNCATED        = -2, // The file, or a table, is shorter than its contents say
-    XFONT_ERR_NOT_SFNT         = -3, // Not a font file
-    XFONT_ERR_CFF              = -4, // OpenType with CFF outlines ('OTTO')
-    XFONT_ERR_COLLECTION       = -5, // Font collection ('ttcf', .ttc)
-    XFONT_ERR_WOFF             = -6, // Compressed web font
-    XFONT_ERR_MISSING_TABLE    = -7,
-    XFONT_ERR_BAD_TABLE        = -8, // A table's values are invalid
-    XFONT_ERR_NO_UNICODE_CMAP  = -9,
-    XFONT_ERR_VARIABLE_NO_HVAR = -10, // Variable font without HVAR. Advances would need gvar phantom points
-    XFONT_ERR_TOO_MANY_AXES    = -11,
-    XFONT_ERR_TOO_MANY_REGIONS = -12,
-    XFONT_ERR_VARIABLE_NO_GVAR = -13,
-    XFONT_ERR_OUTLINE_MEM      = -14, // xfont_init: maxp says outlines need more than XFONT_MAX_OUTLINE_MEM
-    XFONT_ERR_OUTLINE_TOO_BIG  = -15, // xfont_outline: the glyph doesn't fit the memory given (or breaks maxp)
-    XFONT_ERR_BAD_GLYPH        = -16, // The glyph's data, or for xfont_raster the outline's contour ends, are invalid
-    XFONT_ERR_RASTER_MEM       = -17, // xfont_raster: less memory than xfont_raster_mem_size
-    XFONT_ERR_RASTER_BOX       = -18, // xfont_raster: the box is negative, over XFONT_MAX_RASTER_SIZE, or wider than
-                                      // the stride
+    XFONT_ERR_OUT_FULL              = -1, // Batch calls: the output buffer is smaller than the input. See XFontResult
+    XFONT_ERR_TRUNCATED             = -2, // The file, or a table, is shorter than its contents say
+    XFONT_ERR_NOT_SFNT              = -3, // Not a font file
+    XFONT_ERR_CFF                   = -4, // OpenType with CFF outlines ('OTTO')
+    XFONT_ERR_COLLECTION            = -5, // Font collection ('ttcf', .ttc)
+    XFONT_ERR_WOFF                  = -6, // Compressed web font
+    XFONT_ERR_MISSING_TABLE         = -7,
+    XFONT_ERR_BAD_TABLE             = -8, // A table's values are invalid
+    XFONT_ERR_NO_UNICODE_CMAP       = -9,
+    XFONT_ERR_VARIABLE_NO_HVAR      = -10, // Variable font without HVAR. We'd need gvar phantom points for advances
+    XFONT_ERR_TOO_MANY_AXES         = -11,
+    XFONT_ERR_TOO_MANY_REGIONS      = -12,
+    XFONT_ERR_VARIABLE_NO_GVAR      = -13,
+    XFONT_ERR_OUTLINE_MEM           = -14, // xfont_init: maxp says outlines need more than XFONT_MAX_OUTLINE_MEM
+    XFONT_ERR_OUTLINE_TOO_BIG       = -15, // xfont_outline: the glyph doesn't fit the memory given (or breaks maxp)
+    XFONT_ERR_BAD_GLYPH             = -16, // Invalid glyph data. For xfont_raster, invalid contour ends
+    XFONT_ERR_RASTER_WORKING_MEMORY = -17, // xfont_raster: less memory than xfont_raster_working_memory_size
+    XFONT_ERR_RASTER_BOX = -18, // xfont_raster: the box is negative, over XFONT_MAX_RASTER_SIZE, or wider than
+                                // the stride
 } XFontStatus;
 
-// How far a batch call got. Without shaping, every call is one output per input, so 'in_consumed' and
-// 'out_written' are equal and the only error is XFONT_ERR_OUT_FULL (output capacity < input count). To continue,
-// call again with the input from 'in_consumed' into a new buffer.
+// How far a batch call got. There's no shaping, so it's always one output per input, 'in_consumed' always equals
+// 'out_written', and the only possible error is XFONT_ERR_OUT_FULL (output capacity < input count).
+// To continue, call again starting from input 'in_consumed' with a fresh output buffer
 typedef struct XFontResult
 {
     XFontStatus status;
@@ -111,7 +210,7 @@ typedef struct XFontResult
     int         out_written;
 } XFontResult;
 
-// cmap pages for xfont_init to build. Pages 0x00 (ASCII, Latin-1) and 0x20 (punctuation, currency) are always built
+// Extra cmap pages for xfont_init to build. 0x00 (ASCII, Latin-1) & 0x20 (punctuation, currency) are always built
 typedef enum XFontScript
 {
     XFONT_SCRIPT_LATIN    = 1 << 0, // 0x01, 0x02: Latin Extended A/B (Central European, Turkish, Romanian)
@@ -147,8 +246,8 @@ typedef struct XFont
     int       num_axes;
     XFontAxis axes[XFONT_MAX_AXES];
 
-    // cmap fast path. page_of_block[cp >> 8] is an index into 'pages', or XFONT_PAGE_NONE (binary search the cmap) or
-    // XFONT_PAGE_EMPTY (the font has no glyphs in that block)
+    // Fast cmap lookups. page_of_block[cp >> 8] is either an index into 'pages', XFONT_PAGE_NONE (binary search the
+    // cmap), or XFONT_PAGE_EMPTY (the font has no glyphs in that block)
     uint8_t  page_of_block[256];
     int      num_pages;
     uint16_t pages[XFONT_MAX_PAGES][256];
@@ -177,39 +276,33 @@ typedef struct XFontPoint
     float x, y; // Font units, y up, relative to the glyph origin
 } XFontPoint;
 
-// A glyph outline as quadratic segments. Each contour is a closed run of points on, control, on, control, ..., on
-// whose last point repeats its first, so segment k of a contour starting at point s is points s+2k, s+2k+1, s+2k+2.
-// Straight lines are segments with the control point halfway between the ends
-typedef struct XFontOutline
+// A glyph outline made of quadratic segments. Each contour is a closed run of points: on, control, on, ..., on
+// The last point repeats the first, so segment k of a contour starting at point s is points s+2k, s+2k+1, s+2k+2.
+// Straight lines are segments with their control point halfway between the ends
+typedef struct XFontGlyphOutline
 {
     int               num_points, num_contours;
-    const XFontPoint* points;      // In the memory given to xfont_outline
+    const XFontPoint* points;      // Lives in the memory you gave xfont_outline
     const uint16_t*   contour_end; // Index of each contour's last point (the repeat of its first)
-} XFontOutline;
+} XFontGlyphOutline;
 
 typedef enum XFontRasterMode
 {
     XFONT_RASTER_GREY = 0, // 1 byte per pixel
-    XFONT_RASTER_LCD  = 1, // 4 bytes per pixel: R, G, B coverage of a horizontal RGB stripe display, then 0. Laid
-                           // out to go straight into an RGBA8 atlas. Filtered across subpixels with a 3-tap box,
-                           // FreeType's FT_LCD_FILTER_LIGHT: each subpixel averages itself and one neighbour each side,
-                           // a pixel's width, which cancels the colour of anything a pixel wide. Meant for gamma
-                           // correct blending
-    XFONT_RASTER_LCD_BGR = 2, // Like XFONT_RASTER_LCD, for a BGR stripe display: the leftmost subpixel's coverage is
-                              // written to B. Still R, G, B, 0 in memory
-    // OR into an LCD mode for FreeType's default 5-tap filter (FT_LCD_FILTER_DEFAULT, 8 77 86 77 8 / 256) in place of
-    // the light one: it also takes in 2 subpixels each side, so it's softer and leaves less colour on detail finer
-    // than a pixel. Its faint outer taps hide the colour error of blending that isn't gamma correct, but show as an
-    // extra coloured column when it is. Boxes reach 2/3 px past the ink instead of 1/3
-    XFONT_RASTER_FIR5 = 4,
-
+    // Meant for horizontal RGB striped displays
+    // 4 bytes per pixel: R, G, B, 0. Ready to copy into an RGBA8 texture (OpenGL or similar)
+    // Uses a 3 tap version of FreeType's light filter (FT_LCD_FILTER_LIGHT).
+    // Meant for gamma correct blending
+    XFONT_RASTER_LCD = 1,
+    // Same as above but with BGR0 layout. BGR displays are less common, but they're out there
+    XFONT_RASTER_LCD_BGR = 2,
 } XFontRasterMode;
 
 // Where a glyph's bitmap sits, in whole pixels
 typedef struct XFontBitmapBox
 {
-    int left;          // Left edge, right of the glyph origin
-    int top;           // Top edge, above the baseline
+    int left;          // Pixels right of the glyph origin
+    int top;           // Pixels above the baseline
     int width, height; // Pixels. Rows are top to bottom
 } XFontBitmapBox;
 
@@ -219,71 +312,76 @@ XFontStatus xfont_init(XFont* font, const void* data, size_t len, unsigned scrip
 // Axes not in 'values' get their default. Fonts without variations get an all-default instance
 XFontStatus xfont_instance_init(const XFont* font, XFontInstance* inst, const XFontAxisValue* values, int num_values);
 
-// Glyph ids for 'codepoints'. 0 where the font has none
-XFontResult xfont_cmap(const XFont* font, const uint32_t* codepoints, int n, uint16_t* glyphs, int cap);
+XFontResult xfont_codepoints_to_glyphs(
+    const XFont*    font,
+    const uint32_t* in_codepoints,
+    int             num_in,
+    uint16_t*       out_glyphs,
+    int             num_out);
 
-// Horizontal advances in font units (multiply by size / units_per_em), with HVAR applied for 'inst', unrounded.
+// Horizontal advances in font units (multiply by size / units_per_em) with HVAR applied for 'inst'. Not rounded.
 // 'inst' may be NULL for the font's defaults. Glyph ids past the font's glyph count get 0
 XFontResult
 xfont_advances(const XFont* font, const XFontInstance* inst, const uint16_t* glyphs, int n, float* advances, int cap);
 
-// Bytes of memory xfont_outline needs for any glyph in this font, from maxp. At most XFONT_MAX_OUTLINE_MEM
+// Bytes xfont_outline needs for any glyph in this font, read from maxp. Never more than XFONT_MAX_OUTLINE_MEM
 size_t xfont_outline_mem_size(const XFont* font);
 
-// The outline of 'glyph' at 'inst' (NULL for the defaults), written into 'mem' and valid until 'mem' is reused.
-// 'mem_len' can be less than xfont_outline_mem_size: only glyphs that don't fit fail (XFONT_ERR_OUTLINE_TOO_BIG).
-// Empty glyphs, and glyph ids past the font's glyph count, give 0 points
+// Writes the outline of 'glyph' at 'inst' (NULL for the defaults) into 'mem'. Valid until you reuse 'mem'.
+// 'mem_len' can be less than xfont_outline_mem_size, in which case only glyphs that don't fit fail
+// (XFONT_ERR_OUTLINE_TOO_BIG). Empty glyphs and glyph ids past the font's glyph count give 0 points
 XFontStatus xfont_outline(
     const XFont*         font,
     const XFontInstance* inst,
     uint16_t             glyph,
     void*                mem,
     size_t               mem_len,
-    XFontOutline*        out);
+    XFontGlyphOutline*   out);
 
-// Rasterising. 'scale' is pixels per font unit (size_px / units_per_em). 'x_offset' moves the glyph right by a
-// fraction of a pixel, for subpixel positioning (0 for whole pixels).
-// The box that holds every pixel the outline touches, with its edges rounded to 1/64 px. LCD boxes reach 1 subpixel
-// further on each side for the filter, 2 with XFONT_RASTER_FIR5.
-// An empty outline gives an empty box
-XFontBitmapBox xfont_raster_box(const XFontOutline* outline, float scale, float x_offset, XFontRasterMode mode);
+// Rasterising. 'scale' is pixels per font unit (size_px / units_per_em). 'x_offset' shifts the glyph right by a
+// fraction of a pixel for subpixel positioning. Use 0 for whole pixels
+
+// Returns a box holding every pixel the outline touches, with edges rounded to 1/64 px. LCD boxes reach 1 subpixel
+// further each side for the filter. Empty outlines give an empty box
+XFontBitmapBox xfont_raster_box(const XFontGlyphOutline* outline, float scale, float x_offset, XFontRasterMode mode);
 
 // Bytes of working memory xfont_raster needs for 'box'. 0 if the box is invalid (see XFONT_ERR_RASTER_BOX)
-size_t xfont_raster_mem_size(XFontBitmapBox box, XFontRasterMode mode);
+size_t xfont_raster_working_memory_size(XFontBitmapBox box, XFontRasterMode mode);
 
-// Writes linear coverage (0 to 255, the fraction of each pixel's area inside the outline, non-zero winding) into
-// 'pixels': box.height rows 'stride' bytes apart, each box.width pixels of 1 (grey) or 4 (LCD, LCD_BGR) bytes. 'box' is
-// normally from xfont_raster_box. Anything outside it is clipped. 'mem' is xfont_raster_mem_size(box, mode) bytes
+// Writes linear coverage (0-255, the fraction of each pixel inside the outline, non-zero winding) into 'pixels'.
+// That's box.height rows, 'stride' bytes apart, each box.width pixels of 1 byte (grey) or 4 bytes (LCD, LCD_BGR).
+// 'box' normally comes from xfont_raster_box. Anything outside it is clipped.
+// 'working_memory' must be xfont_raster_working_memory_size(box, mode) bytes
 XFontStatus xfont_raster(
-    const XFontOutline* outline,
-    float               scale,
-    float               x_offset,
-    XFontRasterMode     mode,
-    XFontBitmapBox      box,
-    uint8_t*            pixels,
-    int                 stride,
-    void*               mem,
-    size_t              mem_len);
+    const XFontGlyphOutline* outline,
+    float                    scale,
+    float                    x_offset,
+    XFontRasterMode          mode,
+    XFontBitmapBox           box,
+    uint8_t*                 pixels,
+    int                      stride,
+    void*                    working_memory,
+    size_t                   working_memory_len);
 
-// Font units: hhea, or OS/2 typo metrics when the font asks for them (USE_TYPO_METRICS, as the spec says) or hhea's
-// are all 0 (an old font that only filled in OS/2). descender is negative
+// In font units. Uses hhea, unless the font asks for OS/2 typo metrics (USE_TYPO_METRICS) or hhea's are all 0 (old
+// fonts that only filled in OS/2). 'descender' is negative
 void xfont_get_vmetrics(const XFont* font, int* ascender, int* descender, int* line_gap);
 
 const char* xfont_status_string(XFontStatus status);
 
-// ---- Vertical-only hinting ----
-// As FreeType's light auto-hinter (autofit): points move in y only, so advances and horizontal positions stay as
-// designed. Blue zones are heights many glyphs share. Each is measured per instance from reference glyphs: 'ref' is
-// where flat glyphs end (the top of x), 'shoot' where round ones do (the top of o, which overshoots to look as tall).
-// xfont_hint then does what autofit does with them:
-// - Scales y by up to 2 px over the em so the x-height's overshoot lands on a whole pixel. It rounds up from 3/8 px.
-// - Snaps each zone's ref to the nearest pixel. A zone under 3/4 px tall puts its shoot 0, 1/2 or 1 px beyond that
-//   (overshoots under 1/2 px vanish). A taller zone snaps its shoot to its own nearest pixel.
-// - Snaps the glyph's top and bottom to the nearest zone edge on their side within the em / 40 (at most 1/2 px),
-//   as autofit snaps edges to blue zones.
-// - Maps every point's y piecewise linearly between those snapped heights. Points beyond the outermost ones move
-//   with them.
-// Horizontal stems between zones (the bar of e) aren't snapped
+// ---- Vertical only hinting ----
+// Works like FreeType's light auto-hinter (autofit). Points only move in y, so advances & horizontal positions stay as
+// designed.
+// Blue zones are heights lots of glyphs share. Each zone is measured per instance from reference glyphs. 'ref' is where
+// flat glyphs end (top of x), 'shoot' is where round ones end (top of o, which overshoots so it looks as tall).
+// xfont_hint then copies what autofit does:
+// - Scales y by up to 2px over the em so the x-height's overshoot lands on a whole pixel. Rounds up from 3/8 px
+// - Snaps each zone's ref to the nearest pixel. Zones under 3/4 px tall put their shoot 0, 1/2 or 1 px beyond that
+//   (overshoots under 1/2 px vanish). Taller zones snap their shoot to its own nearest pixel
+// - Snaps the glyph's top & bottom to the nearest zone edge on that side within em / 40 (at most 1/2 px)
+// - Maps every point's y piecewise linearly between those snapped heights. Points beyond the outermost ones move with
+//   them
+// Horizontal stems between zones (eg. the bar of e) aren't snapped
 enum
 {
     XFONT_ZONE_DESCENDER = 0, // Bottom of p
@@ -303,25 +401,25 @@ typedef struct XFontZone
 typedef struct XFontHints
 {
     XFontZone zones[XFONT_NUM_ZONES];
-    float     max_height; // Font units: the em, or the furthest zone when it's beyond. Limits the x-height fit
-    float     snap_dist;  // Font units: a glyph's top or bottom this close to a zone edge snaps to it (the em / 40)
+    float     max_height; // Font units. The em, or the furthest zone if it's beyond that. Limits the x-height fit
+    float     snap_dist;  // Font units. Glyph tops/bottoms this close to a zone edge snap to it (em / 40)
 } XFontHints;
 
-// Measures the zones of 'inst' (NULL for the defaults). 'mem' is scratch for outlines, used during the call only:
-// xfont_outline_mem_size bytes is always enough. A reference glyph that fails to load is left out, and its error is
-// returned once the rest are measured
+// Measures the zones of 'inst' (NULL for the defaults). 'mem' is only scratch during the call, and
+// xfont_outline_mem_size bytes is always enough. Reference glyphs that fail to load are skipped, and the first error
+// is returned after measuring the rest
 XFontStatus
 xfont_hints_init(const XFont* font, const XFontInstance* inst, void* mem, size_t mem_len, XFontHints* hints);
 
-// Hints 'outline' for 'scale' (pixels per font unit) into 'points' (outline->num_points of them, which may be the
-// outline's own) and makes 'out' (which may be 'outline') the hinted outline. Still in font units: rasterise it with
-// the same scale. It shares the contour ends of 'outline'
+// Hints 'outline' for 'scale' (pixels per font unit). Writes outline->num_points to 'points' and sets 'out' to the
+// hinted outline. To hint in place, 'points' may be the outline's own points and 'out' may be 'outline'.
+// It's still in font units, so rasterise with the same scale. Shares contour ends with 'outline'
 void xfont_hint(
-    const XFontHints*   hints,
-    float               scale,
-    const XFontOutline* outline,
-    XFontPoint*         points,
-    XFontOutline*       out);
+    const XFontHints*        hints,
+    float                    scale,
+    const XFontGlyphOutline* outline,
+    XFontPoint*              points,
+    XFontGlyphOutline*       out);
 
 #endif // XHL_FONT_H
 
@@ -343,7 +441,7 @@ static inline uint32_t xfont__u32(const uint8_t* p)
 }
 static inline int32_t xfont__s32(const uint8_t* p) { return (int32_t)xfont__u32(p); }
 
-// Binary search of the Unicode subtable. The slow path behind xfont_cmap's pages
+// Binary search of the Unicode subtable. The slow path behind xfont_codepoints_to_glyphs's pages
 static uint16_t xfont__cmap_search(const XFont* f, uint32_t cp)
 {
     const uint8_t* d   = f->data;
@@ -417,7 +515,7 @@ static uint16_t xfont__cmap_search(const XFont* f, uint32_t cp)
 // Outline memory. xfont_outline_mem_size (from maxp) and xfont_outline (from the glyph) use the same sums, so a size
 // from one always fits the other
 static inline size_t xfont__al(size_t n) { return (n + 7) & ~(size_t)7; }
-// Kept while a composite's components load: its k component offsets, plus 4 phantom points
+// Held while a composite's components load. Its k component offsets plus 4 phantom points
 static inline size_t xfont__comp_bytes(uint32_t k) { return 2 * xfont__al(4 * ((size_t)k + 4)); }
 // gvar working memory for m points, plus 4 phantom points
 static inline size_t xfont__gvar_bytes(uint32_t m)
@@ -432,7 +530,6 @@ static inline size_t xfont__outline_bytes(uint32_t points, uint32_t contours, si
            xfont__al(sizeof(XFontPoint) * (2 * (size_t)points + contours)) + xfont__al(2 * (size_t)contours) + stack;
 }
 
-// Size of a composite glyph's component record from its flags
 static inline uint32_t xfont__component_size(uint32_t flags)
 {
     uint32_t size = 4 + ((flags & 0x0001) ? 4 : 2); // ARG_1_AND_2_ARE_WORDS
@@ -554,7 +651,7 @@ XFontStatus xfont_init(XFont* f, const void* data, size_t len, unsigned scripts)
     {
         if (head_len < 54 || maxp_len < 32 || hhea_len < 36)
             return XFONT_ERR_TRUNCATED;
-        // maxp 1.0, the TrueType version: xfont_outline_mem_size reads its limits
+        // Must be maxp 1.0 (TrueType). xfont_outline_mem_size reads its limits
         if (xfont__u32(d + f->maxp) != 0x00010000)
             return XFONT_ERR_BAD_TABLE;
         f->units_per_em = xfont__u16(d + head + 18);
@@ -575,7 +672,7 @@ XFontStatus xfont_init(XFont* f, const void* data, size_t len, unsigned scripts)
             return XFONT_ERR_TRUNCATED;
     }
 
-    // cmap: pick the best Unicode subtable we can read: the full repertoire (format 12) first, then Windows BMP (3, 1),
+    // cmap. Pick the best Unicode subtable we can read. Prefer format 12 (full repertoire), then Windows BMP (3, 1),
     // then the Unicode platform's BMP subtables
     {
         if (cmap_len < 4)
@@ -612,7 +709,8 @@ XFontStatus xfont_init(XFont* f, const void* data, size_t len, unsigned scripts)
         if (best_score == 0)
             return XFONT_ERR_NO_UNICODE_CMAP;
 
-        // Validate the arrays the search reads, against the file end: old fonts get format 4's length field wrong
+        // Validate the arrays the search reads against the end of the file, not the subtable. Old fonts get format 4's
+        // length field wrong
         const uint64_t avail = len - f->cmap;
         if (f->cmap_format == 4)
         {
@@ -657,7 +755,7 @@ XFontStatus xfont_init(XFont* f, const void* data, size_t len, unsigned scripts)
             a->min             = xfont__s32(rec + 4) / 65536.0f; // 16.16 in the file
             a->def             = xfont__s32(rec + 8) / 65536.0f;
             a->max             = xfont__s32(rec + 12) / 65536.0f;
-            // The spec requires min <= def <= max. Clamp, so normalisation never divides by a negative range
+            // The spec requires min <= def <= max. Clamp anyway so normalisation never divides by a negative range
             if (a->min > a->def)
                 a->min = a->def;
             if (a->max < a->def)
@@ -665,7 +763,7 @@ XFontStatus xfont_init(XFont* f, const void* data, size_t len, unsigned scripts)
         }
     }
 
-    // avar. Ignored when its axis count doesn't match fvar's: it can't be applied to the right axes
+    // avar. Ignored if its axis count doesn't match fvar's, since we can't tell which axes it's for
     if (f->avar)
     {
         uint32_t       p          = 8;
@@ -687,7 +785,7 @@ XFontStatus xfont_init(XFont* f, const void* data, size_t len, unsigned scripts)
             warning = XFONT_WARN_AVAR2_IGNORED;
     }
 
-    // HVAR. Everything xfont_advances reads is validated here, so it only range checks indices
+    // HVAR. Everything xfont_advances reads is validated here, so it only has to range check indices
     if (f->num_axes > 0)
     {
         if (!hvar)
@@ -762,8 +860,8 @@ XFontStatus xfont_init(XFont* f, const void* data, size_t len, unsigned scripts)
         f->hvar_store = (uint32_t)store;
     }
 
-    // gvar: the header, shared tuples and per-glyph offsets are validated here, so xfont_outline only checks each
-    // glyph's own variation data as it reads it. Required for variable fonts, like HVAR
+    // gvar. Required for variable fonts, like HVAR. The header, shared tuples & per glyph offsets are validated here,
+    // so xfont_outline only checks each glyph's own variation data as it reads it
     if (f->num_axes > 0)
     {
         if (!f->gvar)
@@ -820,9 +918,9 @@ XFontStatus xfont_init(XFont* f, const void* data, size_t len, unsigned scripts)
         if (scripts & XFONT_SCRIPT_SYMBOLS)
             blocks[num_blocks++] = 0x21, blocks[num_blocks++] = 0x22;
 
-        // Pages are filled by walking the segments that overlap the block, once each. That gives the same result as
-        // xfont__cmap_search per codepoint only when segment ends are sorted, as the spec requires. A font with
-        // unsorted ends gets the per-codepoint search, so the pages and the fallback always agree
+        // Pages are filled by walking each segment that overlaps the block once. That only matches xfont__cmap_search
+        // when segment ends are sorted, which the spec requires. Fonts with unsorted ends fall back to searching per
+        // codepoint, so the pages & the fallback always agree
         const uint8_t* cm       = d + f->cmap;
         const int      is_fmt4  = f->cmap_format == 4;
         const uint32_t num_segs = is_fmt4 ? xfont__u16(cm + 6) / 2 : xfont__u32(cm + 12);
@@ -862,8 +960,8 @@ XFontStatus xfont_init(XFont* f, const void* data, size_t len, unsigned scripts)
                 const uint32_t lo_cp = block << 8;
                 const uint32_t hi_cp = lo_cp | 0xff;
 
-                // First segment whose end >= lo_cp. Segment s then owns the codepoints after the previous segment's
-                // end, up to its own end, from its start
+                // First segment whose end >= lo_cp. Each segment owns the codepoints from its start (or just past the
+                // previous segment's end) up to its own end
                 uint32_t lo = 0, hi = num_segs;
                 while (lo < hi)
                 {
@@ -962,9 +1060,10 @@ XFontStatus xfont_instance_init(const XFont* f, XFontInstance* inst, const XFont
             status = XFONT_WARN_UNKNOWN_AXIS;
     }
 
-    // Normalisation, as the spec's "Coordinate scales and normalization". The spec does it in 16.16 and ends with
-    // an exact 2.14 value, which is what every implementation must agree on. Here the divisions are in double, rounded
-    // to 16.16, so only the spec's 16.16 rounding of a division could differ, by 1/65536 before the 2.14 rounding
+    // Normalisation, from the spec's "Coordinate scales and normalization". The spec does this in 16.16 and ends with
+    // an exact 2.14 value, which every implementation must agree on. We divide in double then round to 16.16, so the
+    // only possible difference is the spec's own 16.16 rounding of the division. That's off by 1/65536 at most, before
+    // the 2.14 rounding
     int32_t n16[XFONT_MAX_AXES]; // 16.16
     for (int i = 0; i < f->num_axes; i++)
     {
@@ -979,9 +1078,9 @@ XFontStatus xfont_instance_init(const XFont* f, XFontInstance* inst, const XFont
         n16[i] = (int32_t)floor(n * 65536.0 + 0.5);
     }
 
-    // avar segment maps: piecewise linear between F2DOT14 pairs. The spec's rules: a map without the -1, 0 and 1
-    // identity pairs doesn't modify its axis, and a pair whose 'from' doesn't increase or whose 'to' decreases is
-    // ignored. The input is already clamped to -1..1, so it always falls inside the map
+    // avar segment maps, piecewise linear between F2DOT14 pairs. Per the spec, a map missing the -1, 0 & 1 identity
+    // pairs doesn't touch its axis, and pairs whose 'from' doesn't increase or whose 'to' decreases are skipped.
+    // Input is already clamped to -1..1, so it always lands inside the map
     if (f->avar)
     {
         uint32_t p = f->avar + 8;
@@ -1026,11 +1125,11 @@ XFontStatus xfont_instance_init(const XFont* f, XFontInstance* inst, const XFont
         }
     }
 
-    // 16.16 to 2.14 as the spec says: add 2, then shift right by 2 (rounding to nearest, ties up)
+    // 16.16 to 2.14, as the spec says. Add 2, shift right by 2 (round to nearest, ties up)
     for (int i = 0; i < f->num_axes; i++)
         inst->coords[i] = (float)floor((n16[i] + 2) / 4.0) / 16384.0f;
 
-    // HVAR region scalars: the product of each axis's scalar
+    // HVAR region scalars. Each is the product of its axis scalars
     if (f->hvar_store)
     {
         const uint8_t* regions      = d + f->hvar_store + xfont__u32(d + f->hvar_store + 2);
@@ -1052,7 +1151,7 @@ XFontStatus xfont_instance_init(const XFont* f, XFontInstance* inst, const XFont
     return status;
 }
 
-XFontResult xfont_cmap(const XFont* f, const uint32_t* codepoints, int n, uint16_t* glyphs, int cap)
+XFontResult xfont_codepoints_to_glyphs(const XFont* f, const uint32_t* codepoints, int n, uint16_t* glyphs, int cap)
 {
     XFontResult res = {XFONT_OK, n, n};
     if (cap < n)
@@ -1089,7 +1188,7 @@ xfont_advances(const XFont* f, const XFontInstance* inst, const uint16_t* glyphs
         for (int i = 0; i < f->num_axes; i++)
             use_hvar |= inst->coords[i] != 0;
 
-    // Read once per batch: HVAR's mapping and store headers
+    // HVAR's mapping & store headers. Read once per batch
     const uint8_t* store      = d + f->hvar_store;
     const uint32_t data_count = use_hvar ? xfont__u16(store + 6) : 0;
     const uint8_t* map        = d + f->hvar_map;
@@ -1169,12 +1268,12 @@ xfont_advances(const XFont* f, const XFontInstance* inst, const uint16_t* glyphs
 
 // ---- Outlines ----
 //
-// xfont_outline works in two passes over the glyph (and its components, for a composite):
-// 1. xfont__measure adds up points, contours and the most working memory any step needs, so the caller's memory is
-//    checked once, before anything is written.
-// 2. xfont__load decodes points into TrueType form (points, on-curve flags, contour ends), applying gvar to each
-//    simple glyph and to each composite's component offsets. Working memory is a stack in the caller's memory.
-// Then the points are shifted to the origin and converted to quadratic segments.
+// xfont_outline makes two passes over the glyph (and its components if it's a composite):
+// 1. xfont__measure adds up points, contours and the peak working memory needed, so we can check your memory once
+//    before writing anything
+// 2. xfont__load decodes points into TrueType form (points, on-curve flags, contour ends) and applies gvar to each
+//    simple glyph and each composite's component offsets. Working memory is a stack inside your memory
+// Then the points are shifted to the origin and converted to quadratic segments
 
 typedef struct XFontMeasure
 {
@@ -1200,7 +1299,7 @@ typedef struct XFontLoad
     uint8_t* stack_end;
 } XFontLoad;
 
-// Where a glyph's data is in the file. 0 when loca's offsets for it are invalid
+// Where a glyph's data is in the file. Returns 0 if its loca offsets are invalid
 static int xfont__glyph_range(const XFont* f, uint32_t glyph, uint32_t* start, uint32_t* end)
 {
     const uint8_t* loca = f->data + f->loca;
@@ -1319,8 +1418,8 @@ static int32_t xfont__unpack_points(const uint8_t** pp, const uint8_t* end, uint
     return (int32_t)count;
 }
 
-// Reads 'count' packed deltas. Delta i is for point pts[i] (point i when pts is NULL). It's written to out[point] and
-// the point is marked touched, unless the point is past 'limit'. Returns 0 if the data is invalid
+// Reads 'count' packed deltas. Delta i is for point pts[i], or point i when pts is NULL. Writes it to out[point] and
+// marks the point touched, unless the point is past 'limit'. Returns 0 for invalid data
 static int xfont__unpack_deltas(
     const uint8_t** pp,
     const uint8_t*  end,
@@ -1379,9 +1478,9 @@ static inline float xfont__iup(float c, float c1, float d1, float c2, float d2)
     return d1 + (c - c1) * (d2 - d1) / (c2 - c1);
 }
 
-// Applies gvar to m points plus 4 phantom points, px[0..m+3] and py[0..m+3]. For a simple glyph, 'ends' are its
-// contour ends relative to px, and untouched points get inferred deltas (IUP). For a composite, 'ends' is NULL: the
-// points are component offsets, and there's no IUP
+// Applies gvar to m points + 4 phantom points, px[0..m+3] and py[0..m+3]. For simple glyphs, 'ends' are contour ends
+// relative to px, and untouched points get inferred deltas (IUP). For composites 'ends' is NULL, the points are
+// component offsets, and there's no IUP
 static XFontStatus xfont__apply_gvar(
     XFontLoad*      L,
     uint32_t        glyph,
@@ -1527,8 +1626,8 @@ static XFontStatus xfont__apply_gvar(
             break;
         }
 
-        // IUP: untouched points of a contour with touched points get deltas inferred from the touched points either
-        // side of them (cyclically), from the default coordinates. Inferred points are marked 2
+        // IUP. Untouched points in a contour with touched points get deltas inferred from the nearest touched points
+        // either side (wrapping around), using the default coordinates. Inferred points are marked 2
         for (uint32_t c = 0; ends && !all && c < num_contours; c++)
         {
             const uint32_t s     = c ? ends[c - 1] - ends_base + 1u : 0;
@@ -1568,7 +1667,7 @@ static XFontStatus xfont__apply_gvar(
     return status;
 }
 
-// Appends the glyph's points to L in TrueType form. *pp1x gets its varied left phantom point: the origin
+// Appends the glyph's points to L in TrueType form. Sets *pp1x to its varied left phantom point, ie. the origin
 static XFontStatus xfont__load(XFontLoad* L, uint32_t glyph, int depth, float* pp1x)
 {
     const XFont*   f = L->f;
@@ -1583,7 +1682,7 @@ static XFontStatus xfont__load(XFontLoad* L, uint32_t glyph, int depth, float* p
     if (e - s < 10)
         return XFONT_ERR_BAD_GLYPH;
 
-    // Phantom points: pp1 = (xMin - lsb, 0), pp2 = pp1 + (advance, 0). The vertical ones (pp3, pp4) aren't used
+    // Phantom points. pp1 = (xMin - lsb, 0), pp2 = pp1 + (advance, 0). We don't use the vertical ones (pp3, pp4)
     float pp1, adv;
     {
         const uint32_t nh   = f->num_hmetrics;
@@ -1641,8 +1740,8 @@ static XFontStatus xfont__load(XFontLoad* L, uint32_t glyph, int depth, float* p
                     fl[++i] = flag;
             }
         }
-        // Coordinates: x then y, each a delta from the previous point. SHORT: one byte, the other flag giving its
-        // sign. Not SHORT: the other flag means "same as before", else a signed 16-bit delta
+        // Coordinates, x then y, each a delta from the previous point. SHORT means one byte, with the other flag as
+        // its sign. Otherwise the other flag means "same as before", else it's a signed 16 bit delta
         for (int axis = 0; axis < 2; axis++)
         {
             const uint8_t short_bit = axis ? 0x04 : 0x02;
@@ -1671,7 +1770,7 @@ static XFontStatus xfont__load(XFontLoad* L, uint32_t glyph, int depth, float* p
         for (uint32_t i = 0; i < n; i++)
             fl[i] &= 1; // ON_CURVE_POINT
 
-        // Phantom points go after the glyph's points while gvar runs. Later glyphs overwrite them
+        // Phantom points sit after the glyph's points while gvar runs. Later glyphs overwrite them
         L->x[base + n] = pp1, L->y[base + n] = 0;
         L->x[base + n + 1] = pp1 + adv, L->y[base + n + 1] = 0;
         L->x[base + n + 2] = L->y[base + n + 2] = L->x[base + n + 3] = L->y[base + n + 3] = 0;
@@ -1782,7 +1881,7 @@ static XFontStatus xfont__load(XFontLoad* L, uint32_t glyph, int depth, float* p
         if (flags & 0x0002) // ARGS_ARE_XY_VALUES
         {
             off_x = px[i], off_y = py[i];
-            // Offsets aren't transformed unless SCALED_COMPONENT_OFFSET asks: the spec's recommended default
+            // Offsets aren't transformed unless SCALED_COMPONENT_OFFSET is set. That's the spec's recommended default
             if (have_transform && (flags & 0x0800) && !(flags & 0x1000))
             {
                 const float x0 = off_x;
@@ -1792,7 +1891,7 @@ static XFontStatus xfont__load(XFontLoad* L, uint32_t glyph, int depth, float* p
         }
         else
         {
-            // Point matching: move the component so its point arg2 lands on the composite's point arg1
+            // Point matching. Move the component so its point arg2 lands on the composite's point arg1
             if (first + arg1 >= base || base + arg2 >= L->n)
             {
                 status = XFONT_ERR_BAD_GLYPH;
@@ -1831,8 +1930,13 @@ size_t xfont_outline_mem_size(const XFont* f)
     return xfont__outline_bytes(points, contours, stack);
 }
 
-XFontStatus
-xfont_outline(const XFont* f, const XFontInstance* inst, uint16_t glyph, void* mem, size_t mem_len, XFontOutline* out)
+XFontStatus xfont_outline(
+    const XFont*         f,
+    const XFontInstance* inst,
+    uint16_t             glyph,
+    void*                mem,
+    size_t               mem_len,
+    XFontGlyphOutline*   out)
 {
     memset(out, 0, sizeof(*out));
     if (glyph >= f->num_glyphs)
@@ -1853,7 +1957,7 @@ xfont_outline(const XFont* f, const XFontInstance* inst, uint16_t glyph, void* m
     if (need > mem_len)
         return XFONT_ERR_OUTLINE_TOO_BIG;
 
-    // Carve the memory as xfont__outline_bytes counts it
+    // Carve up the memory the same way xfont__outline_bytes counts it
     uint8_t*  p = (uint8_t*)mem + ((8 - ((uintptr_t)mem & 7)) & 7);
     XFontLoad L = {0};
     L.f         = f;
@@ -1879,8 +1983,8 @@ xfont_outline(const XFont* f, const XFontInstance* inst, uint16_t glyph, void* m
     for (uint32_t i = 0; pp1x != 0 && i < L.n; i++)
         L.x[i] -= pp1x;
 
-    // To quadratic segments. A contour starts at its first on-curve point, or between its last and first points
-    // when it has none. Two off-curve points in a row imply an on-curve point halfway between them
+    // Convert to quadratic segments. Contours start at their first on-curve point, or halfway between their last and
+    // first points if they have none. Two off-curve points in a row imply an on-curve point halfway between them
     uint32_t np = 0;
     for (uint32_t c = 0; c < L.nc; c++)
     {
@@ -1941,21 +2045,21 @@ xfont_outline(const XFont* f, const XFontInstance* inst, uint16_t glyph, void* m
  ~ Raster ~
  *~*~*~*~*~*/
 //
-// Signed area accumulation (see the attribution at the top of this file). Each edge adds, to every cell row it
-// crosses, the area it covers in its own cells and its height to every cell to its right, as differences into one float
-// per cell. A running sum along each row then gives the signed coverage, and its absolute value clamped to 1 is the
-// non-zero fill. Curves are flattened into lines first.
+// Signed area accumulation (see the attribution at the top of this file). Curves are flattened into lines first.
+// Each edge adds the area it covers in its own cells, and its height to every cell right of it, for every cell row it
+// crosses. These go in as differences, one float per cell. A running sum along each row then gives the signed
+// coverage, and its absolute value clamped to 1 is the non-zero fill.
 //
-// Cells are XFONT__OVERSAMPLE x XFONT__OVERSAMPLE per pixel (per subpixel in LCD mode), averaged. Accumulation alone
-// is exact for one contour, but adds up where contours overlap: a pixel half covered by two overlapping contours
-// would come out fully covered, a dark spot at every join of a crossbar and a stem. Variable fonts keep their
-// contours overlapping, so this is common (Inter, Cascadia Code). With smaller cells, that error only remains in the
-// cells where the overlapping edges meet.
+// Each pixel (subpixel in LCD mode) is XFONT__OVERSAMPLE_X x XFONT__OVERSAMPLE cells, averaged. Accumulation alone is
+// exact for a single contour, but adds up where contours overlap. A pixel half covered by two overlapping contours
+// comes out fully covered, leaving a dark spot at every join of a crossbar and a stem. Variable fonts keep their
+// contours overlapping, so this happens a lot (Inter, Cascadia Code). Smaller cells limit the error to the cells
+// where the overlapping edges meet.
 //
-// Float, not fixed point: the sums carry rounding of around 1e-6 per cell, far below the 1/255 of the output.
+// Float, not fixed point. The sums carry rounding of around 1e-6 per cell, way below the 1/255 of the output.
 //
-// The accumulators of a pixel row's XFONT__OVERSAMPLE cell rows are interleaved: cell (x, j) is at x * os + j, so
-// the running sums of all of them advance together in one vector.
+// The accumulators for a pixel row's XFONT__OVERSAMPLE cell rows are interleaved, so cell (x, j) is at x * os + j.
+// That way the running sums of all of them advance together in one vector
 
 #ifndef XFONT__OVERSAMPLE   // Define it before including this file to try another value (1 turns oversampling off)
 #define XFONT__OVERSAMPLE 4 // Cell rows per pixel row
@@ -1972,7 +2076,7 @@ static inline int xfont__raster_box_ok(XFontBitmapBox b)
     return b.width >= 0 && b.height >= 0 && b.width <= XFONT_MAX_RASTER_SIZE && b.height <= XFONT_MAX_RASTER_SIZE;
 }
 
-XFontBitmapBox xfont_raster_box(const XFontOutline* ol, float scale, float x_offset, XFontRasterMode mode)
+XFontBitmapBox xfont_raster_box(const XFontGlyphOutline* ol, float scale, float x_offset, XFontRasterMode mode)
 {
     XFontBitmapBox box = {0};
     if (ol->num_points <= 0)
@@ -1986,14 +2090,14 @@ XFontBitmapBox xfont_raster_box(const XFontOutline* ol, float scale, float x_off
         x0 = p.x < x0 ? p.x : x0, x1 = p.x > x1 ? p.x : x1;
         y0 = p.y < y0 ? p.y : y0, y1 = p.y > y1 ? p.y : y1;
     }
-    // The LCD filter spreads each subpixel 1 subpixel either way (2 for FIR5), so the box reaches 1/3 px (2/3) further
+    // The LCD filter spreads each subpixel 1 subpixel either way, so the box reaches 1/3 px further
     // on each side. floor(x - 1/3) is the pixel holding the subpixel left of the first one touched, and ceil(x + 1/3)
     // the end of the pixel holding the one right of the last. A whole extra pixel each side would often be empty
     const int   lcd = (mode & 3) != XFONT_RASTER_GREY;
-    const float pad = !lcd ? 0 : (mode & XFONT_RASTER_FIR5) ? 2.0f / 3 : 1.0f / 3;
-    // Edges are rounded to 1/64 px first, as FreeType's 26.6 outlines are, so ink reaching under 1/128 px into a pixel
-    // doesn't add a row or column for it (eg. Inter's cap height at 11 px is 8.003 px). xfont_raster clips that sliver
-    // In pixels, clamped so the conversion to int is defined. Too big a box then fails in xfont_raster
+    const float pad = lcd ? 1.0f / 3 : 0;
+    // Edges are rounded to 1/64 px first, like FreeType's 26.6 outlines, so ink reaching less than 1/128 px into a
+    // pixel doesn't add a whole row or column (eg. Inter's cap height at 11px is 8.003px). xfont_raster clips that
+    // sliver. Clamped so the conversion to int is defined. Boxes that are too big then fail in xfont_raster
     float v[4] = {
         floorf(roundf((x0 * scale + x_offset) * 64) / 64 - pad),
         ceilf(roundf((x1 * scale + x_offset) * 64) / 64 + pad),
@@ -2010,35 +2114,35 @@ XFontBitmapBox xfont_raster_box(const XFontOutline* ol, float scale, float x_off
     return box;
 }
 
-size_t xfont_raster_mem_size(XFontBitmapBox box, XFontRasterMode mode)
+size_t xfont_raster_working_memory_size(XFontBitmapBox box, XFontRasterMode mode)
 {
     if (!xfont__raster_box_ok(box))
         return 0;
-    // Accumulators, one per cell: each row has 2 more, for edges on the right edge. Then one row of coverage per
-    // subpixel, with 2 zeros each side for the LCD filter, and one of bytes. 8 for alignment
+    // One accumulator per cell, plus 2 per row for edges sitting on the right edge. Then a row of coverage per
+    // subpixel with 2 zeros each side for the LCD filter, a row of bytes, and 8 for alignment
     const size_t sub   = (size_t)box.width * ((mode & 3) != XFONT_RASTER_GREY ? 3 : 1);
     const size_t cells = (sub * XFONT__OVERSAMPLE_X + 2) * (size_t)box.height * XFONT__OVERSAMPLE;
     return 8 + sizeof(float) * (cells + sub + 4) + sub;
 }
 
 XFontStatus xfont_raster(
-    const XFontOutline* ol,
-    float               scale,
-    float               x_offset,
-    XFontRasterMode     mode,
-    XFontBitmapBox      box,
-    uint8_t*            pixels,
-    int                 stride,
-    void*               mem,
-    size_t              mem_len)
+    const XFontGlyphOutline* ol,
+    float                    scale,
+    float                    x_offset,
+    XFontRasterMode          mode,
+    XFontBitmapBox           box,
+    uint8_t*                 pixels,
+    int                      stride,
+    void*                    working_memory,
+    size_t                   working_memory_len)
 {
     const int lcd      = (mode & 3) != XFONT_RASTER_GREY;
     const int channels = lcd ? 3 : 1; // Subpixels per pixel
     if (!xfont__raster_box_ok(box) || stride < box.width * (lcd ? 4 : 1))
         return XFONT_ERR_RASTER_BOX;
-    const size_t need = xfont_raster_mem_size(box, mode);
-    if (need > mem_len)
-        return XFONT_ERR_RASTER_MEM;
+    const size_t need = xfont_raster_working_memory_size(box, mode);
+    if (need > working_memory_len)
+        return XFONT_ERR_RASTER_WORKING_MEMORY;
     if (box.width == 0 || box.height == 0)
         return XFONT_OK;
 
@@ -2049,7 +2153,7 @@ XFontStatus xfont_raster(
     const int   w    = sw * osx;
     const int   h    = box.height * os;
     const int   rs   = w + 2;
-    float*      acc  = (float*)((uint8_t*)mem + ((8 - ((uintptr_t)mem & 7)) & 7));
+    float*      acc  = (float*)((uint8_t*)working_memory + ((8 - ((uintptr_t)working_memory & 7)) & 7));
     float*      cov  = acc + (size_t)rs * h + 2; // cov[-2] to cov[sw + 1], the ends stay 0
     uint8_t*    sub8 = (uint8_t*)(cov + sw + 2); // LCD: a row of filtered subpixels as bytes
     const float sx   = scale * (float)(channels * osx);
@@ -2083,8 +2187,8 @@ XFontStatus xfont_raster(
             const float       cx = p[2].x * sx + ox, cy = oy - p[2].y * sy;
             const float       ddx = ax - 2 * bx + cx, ddy = ay - 2 * by + cy;
 
-            // A quadratic strays at most |a - 2b + c| / 4 from its chord, and n equal steps of t divide that by n^2
-            // Straight lines (control point halfway) need no sqrt
+            // A quadratic strays at most |a - 2b + c| / 4 from its chord, and n equal steps of t divide that by n^2.
+            // Straight lines (control point halfway) skip the sqrt
             const float nf = (ddx == 0 && ddy == 0)
                                  ? 1
                                  : ceilf(sqrtf(
@@ -2116,8 +2220,8 @@ XFontStatus xfont_raster(
                             const float d  = dh * dir; // Signed height in this row
                             float       xa = xcur, xb = xcur + dh * dxdy;
                             xcur = xb, ra = rb;
-                            // Clamping x loses nothing: left of the box, all of the height goes to the first pixel;
-                            // right of it, to the accumulators past the last. NaN becomes 0
+                            // Clamping x loses nothing. Left of the box, all the height goes to the first pixel.
+                            // Right of it, it goes to the accumulators past the last. NaN becomes 0
                             xa = xa > 0 ? (xa < (float)w ? xa : (float)w) : 0;
                             xb = xb > 0 ? (xb < (float)w ? xb : (float)w) : 0;
                             if (xa > xb)
@@ -2125,8 +2229,8 @@ XFontStatus xfont_raster(
                                 const float tmp = xa;
                                 xa = xb, xb = tmp;
                             }
-                            // Per pixel column the edge crosses: the part of its height there, and where it is on
-                            // average. The pixel gets the area right of the edge, the next accumulator the rest
+                            // For each pixel column the edge crosses, get its height there and its average x. The
+                            // pixel gets the area right of the edge, the next accumulator gets the rest
                             const int ro  = r % os;
                             float*    row = acc + (size_t)(r - ro) * rs + ro; // Cell kx is row[kx * os]
                             const int k0  = (int)xa;
@@ -2159,18 +2263,13 @@ XFontStatus xfont_raster(
     }
 
     // Running sums to cell coverage, averaged into subpixels. LCD then filters across subpixels with FreeType's light
-    // 3-tap filter, or its default 5-tap one (XFONT_RASTER_FIR5). Both as 5 taps, so one loop runs either. The
-    // weights sum to 1
-    static const float FILTERS[2][5] = {
-        {0, 85 / 256.0f, 86 / 256.0f, 85 / 256.0f, 0},
-        {8 / 256.0f, 77 / 256.0f, 86 / 256.0f, 77 / 256.0f, 8 / 256.0f},
-    };
-    const float* lcd_filter = FILTERS[(mode & XFONT_RASTER_FIR5) ? 1 : 0];
-    const float  cell_area  = 1.0f / (float)(osx * os);
+    // 3 tap filter. Weights sum to 1
+    static const float lcd_filter[3] = {85 / 256.0f, 86 / 256.0f, 85 / 256.0f};
+    const float        cell_area     = 1.0f / (float)(osx * os);
     for (int r = 0; r < box.height; r++)
     {
-        // The pixel row's os cell rows are independent running sums, side by side in memory, so the j loops
-        // vectorise: one os wide add, abs, min and add per cell column
+        // The pixel row's os cell rows are independent running sums sitting side by side in memory, so the j loops
+        // vectorise into one os wide add, abs, min & add per cell column
         {
             const float* a                      = acc + (size_t)r * os * rs;
             float        sum[XFONT__OVERSAMPLE] = {0};
@@ -2193,16 +2292,15 @@ XFontStatus xfont_raster(
         uint8_t* out = pixels + (size_t)r * stride;
         if (lcd)
         {
-            // Filtered subpixels to bytes, all in a row so it vectorises. The filter reads 2 past the row's ends,
-            // the zeros around cov
+            // Filtered subpixels to bytes, in one pass so it vectorises. The filter reads 1 past each end of the row,
+            // which are the zeros around cov
             for (int x = 0; x < sw; x++)
             {
-                const float* k = cov + x - 2;
-                float v = lcd_filter[0] * k[0] + lcd_filter[1] * k[1] + lcd_filter[2] * k[2] + lcd_filter[3] * k[3] +
-                          lcd_filter[4] * k[4];
-                v       = v * cell_area;
-                v       = v < 1 ? v : 1;
-                sub8[x] = (uint8_t)(v * 255 + 0.5f);
+                const float* k = cov + x - 1;
+                float        v = lcd_filter[0] * k[0] + lcd_filter[1] * k[1] + lcd_filter[2] * k[2];
+                v              = v * cell_area;
+                v              = v < 1 ? v : 1;
+                sub8[x]        = (uint8_t)(v * 255 + 0.5f);
             }
             // Then pixel x is subpixels 3x to 3x + 2 (R, G, B, or B, G, R on a BGR display), and 0
             const int r_sub = (mode & 3) == XFONT_RASTER_LCD_BGR ? 2 : 0;
@@ -2232,9 +2330,9 @@ XFontStatus xfont_raster(
  ~ Hinting ~
  *~*~*~*~*~*~*/
 
-// The highest y of the outline's points (top != 0), or the lowest. Font units. Control points included, as autofit
-// does: the hinted control then lands exactly on the snapped height, and the curve within it
-static float xfont__outline_extreme(const XFontOutline* ol, int top)
+// The highest (top != 0) or lowest y of the outline's points, in font units. Includes control points like autofit
+// does, so the hinted control point lands exactly on the snapped height with the curve inside it
+static float xfont__outline_extreme(const XFontGlyphOutline* ol, int top)
 {
     float best = ol->points[0].y;
     for (int i = 1; i < ol->num_points; i++)
@@ -2269,7 +2367,7 @@ XFontStatus xfont_hints_init(const XFont* f, const XFontInstance* inst, void* me
     h->snap_dist  = (float)(f->units_per_em / 40); // Integer division, as autofit
     for (int z = 0; z < XFONT_NUM_ZONES; z++)
     {
-        // [0] flat, [1] round. Medians, as autofit takes
+        // [0] flat, [1] round. Medians, same as autofit
         float med[2]   = {0, 0};
         int   found[2] = {0, 0};
         for (int kind = 0; kind < 2; kind++)
@@ -2281,11 +2379,11 @@ XFontStatus xfont_hints_init(const XFont* f, const XFontInstance* inst, void* me
             {
                 const uint32_t cp    = (uint8_t)chars[i];
                 uint16_t       glyph = 0;
-                XFontResult    res   = xfont_cmap(f, &cp, 1, &glyph, 1);
+                XFontResult    res   = xfont_codepoints_to_glyphs(f, &cp, 1, &glyph, 1);
                 if (res.status < 0 || glyph == 0)
                     continue;
-                XFontOutline ol;
-                XFontStatus  status = xfont_outline(f, inst, glyph, mem, mem_len, &ol);
+                XFontGlyphOutline ol;
+                XFontStatus       status = xfont_outline(f, inst, glyph, mem, mem_len, &ol);
                 if (status < 0 && first_err == XFONT_OK)
                     first_err = status;
                 if (status < 0 || ol.num_points == 0)
@@ -2307,7 +2405,7 @@ XFontStatus xfont_hints_init(const XFont* f, const XFontInstance* inst, void* me
         zone->found     = 1;
         zone->ref       = found[0] ? med[0] : med[1];
         zone->shoot     = found[1] ? med[1] : zone->ref;
-        // Round glyphs ending inside the flat ones: both become the middle, as in autofit
+        // If round glyphs end inside the flat ones, set both to the middle like autofit does
         const int inside = zone_chars[z].top ? zone->shoot < zone->ref : zone->shoot > zone->ref;
         if (inside)
             zone->ref = zone->shoot = (zone->ref + zone->shoot) * 0.5f;
@@ -2317,7 +2415,8 @@ XFontStatus xfont_hints_init(const XFont* f, const XFontInstance* inst, void* me
     return first_err;
 }
 
-// Adds a point of the y mapping: 'c' (pixels, scaled) goes to 'f'. Kept sorted by c. A point already at c stays
+// Adds a point to the y mapping where 'c' (scaled pixels) maps to 'f'. Kept sorted by c. If there's already a point
+// at c, it's kept
 static void xfont__hint_map_add(float* cur, float* fit, int* n, float c, float f)
 {
     int i = 0;
@@ -2330,7 +2429,12 @@ static void xfont__hint_map_add(float* cur, float* fit, int* n, float c, float f
     cur[i] = c, fit[i] = f, (*n)++;
 }
 
-void xfont_hint(const XFontHints* h, float scale, const XFontOutline* ol, XFontPoint* points, XFontOutline* out)
+void xfont_hint(
+    const XFontHints*        h,
+    float                    scale,
+    const XFontGlyphOutline* ol,
+    XFontPoint*              points,
+    XFontGlyphOutline*       out)
 {
     // Rounding decisions are made in 26.6, as autofit makes them, so both go the same way
     float s = scale;
@@ -2368,10 +2472,10 @@ void xfont_hint(const XFontHints* h, float scale, const XFontOutline* ol, XFontP
     float cur[2 * XFONT_NUM_ZONES + 2], fit[2 * XFONT_NUM_ZONES + 2];
     int   n = 0;
 
-    // The glyph's top and bottom snap to the nearest zone edge on their side within snap_dist (at most 1/2 px), as
-    // autofit snaps edges to blue zones. So a round glyph overshooting a little more than the zone's reference glyphs
-    // (the bottom of a) still sits on the snapped overshoot. Added first, so they win over a zone edge at the same
-    // height
+    // Snap the glyph's top & bottom to the nearest zone edge on that side within snap_dist (at most 1/2 px), like
+    // autofit snaps edges to blue zones. That way round glyphs that overshoot a little more than the zone's reference
+    // glyphs (eg. the bottom of a) still sit on the snapped overshoot. Added first so they win over zone edges at the
+    // same height
     for (int top = 0; top < 2 && ol->num_points > 0; top++)
     {
         const float e    = xfont__outline_extreme(ol, top) * s;
@@ -2486,8 +2590,8 @@ const char* xfont_status_string(XFontStatus status)
         return "glyph outline doesn't fit the memory given";
     case XFONT_ERR_BAD_GLYPH:
         return "glyph data is invalid";
-    case XFONT_ERR_RASTER_MEM:
-        return "raster memory smaller than xfont_raster_mem_size";
+    case XFONT_ERR_RASTER_WORKING_MEMORY:
+        return "raster working memory smaller than xfont_raster_working_memory_size";
     case XFONT_ERR_RASTER_BOX:
         return "raster box negative, too big or wider than the stride";
     }
