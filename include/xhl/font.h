@@ -1,6 +1,13 @@
 /*
  * Released into the public domain by Tré Dudman - 2026
  * For licensing and more info see https://github.com/Tremus/xhl
+ *
+ * All code in this file is released into the public domain. However, the rasteriser is based on font-rs by Raph
+ * Levien (https://github.com/raphlinus/font-rs, src/raster.rs Copyright 2015 Google Inc., src/accumulate.rs
+ * Copyright 2018 Google Inc.; see "Inside the fastest font renderer in the world", 2016), which is licensed under
+ * the Apache License 2.0 (https://github.com/raphlinus/font-rs/blob/master/LICENSE). Its terms likely also apply to the
+ * rasteriser, so keep this notice and include the Apache 2.0 licence when redistributing. The same technique is
+ * used by stb_truetype v2's rasteriser.
  */
 #ifndef XHL_FONT_H
 #define XHL_FONT_H
@@ -8,9 +15,18 @@
 //
 // Single header. Define XHL_FONT_IMPL in one .c file before including it.
 //
-// Supported: TrueType outlines ('glyf', composites), cmap formats 4 and 12, variable fonts with fvar + avar (v1) + HVAR
-// + gvar. Rasterising to linear coverage, greyscale or LCD subpixel. Vertical-only hinting of Latin blue zones. Not
-// yet: kerning. Not planned: horizontal hinting, CFF ('OTTO'), WOFF, collections ('ttcf').
+// Supported:
+//  - TrueType outlines ('glyf', composites)
+//  - cmap formats 4 and 12
+//  - variable fonts with fvar + avar (v1) + HVAR + gvar.
+//  - Greyscale & LCD subpixel rasterising.
+//  - Vertical-only hinting of Latin blue zones.
+// Not planned:
+//  - kerning
+//  - horizontal hinting
+//  - CFF ('OTTO')
+//  - WOFF
+//  - collections ('ttcf').
 //
 // Design:
 // - XFont is a plain struct the caller owns. xfont_init fills it from font data in memory, and nothing changes it
@@ -29,18 +45,13 @@
 // paragraph's 44 distinct glyphs.
 // stb_truetype has no variable fonts (default instance only), no LCD and no hinting, and mallocs inside every raster.
 //
-//                         FreeType 2.14   stb_truetype   xfont
-//   Init                  8.7 us          0.05 us        5.4 us
-//   Layout, paragraph     26 us           7.2 us         7.6 us
-//   Raster, grey          1.4 us          1.2 us         2.0 us
-//   Raster, LCD           3.3 us          -              3.2 us
+//                         FreeType 2.14   stb_truetype   xfont 4x4      xfont 1x1
+//   Init                  9.3 us          0.05 us        5.6 us         5.6 us
+//   Layout, paragraph     27 us           7.1 us         7.4 us         7.3 us
+//   Raster, grey          1.5 us          1.2 us         2.0 us         1.3 us
+//   Raster, LCD           3.4 us          -              3.1 us         1.7 us
 //   Lines of code         225k cmake      5.0k           (see bottom of file)
 //                         114k custom SCU
-//
-// Init is xfont_init (preloaded Latin cmap pages) plus the default instance. stb's only finds table offsets.
-// Lines are raw (comments and blanks included) of every file a Windows build compiles or includes, found with
-// clang -MM: FreeType's default CMake sources (431 files) against libs/freetype_scu.c (189 files: truetype, sfnt,
-// smooth, autofit only). xfont is this header, stb_truetype is its one header.
 
 #include <stddef.h>
 #include <stdint.h>
@@ -1930,10 +1941,10 @@ xfont_outline(const XFont* f, const XFontInstance* inst, uint16_t glyph, void* m
  ~ Raster ~
  *~*~*~*~*~*/
 //
-// Signed area accumulation (as in font-rs and stb_truetype v2). Each edge adds, to every cell row it crosses, the
-// area it covers in its own cells and its height to every cell to its right, as differences into one float per cell.
-// A running sum along each row then gives the signed coverage, and its absolute value clamped to 1 is the non-zero
-// fill. Curves are flattened into lines first.
+// Signed area accumulation (see the attribution at the top of this file). Each edge adds, to every cell row it
+// crosses, the area it covers in its own cells and its height to every cell to its right, as differences into one float
+// per cell. A running sum along each row then gives the signed coverage, and its absolute value clamped to 1 is the
+// non-zero fill. Curves are flattened into lines first.
 //
 // Cells are XFONT__OVERSAMPLE x XFONT__OVERSAMPLE per pixel (per subpixel in LCD mode), averaged. Accumulation alone
 // is exact for one contour, but adds up where contours overlap: a pixel half covered by two overlapping contours
@@ -1946,7 +1957,7 @@ xfont_outline(const XFont* f, const XFontInstance* inst, uint16_t glyph, void* m
 // The accumulators of a pixel row's XFONT__OVERSAMPLE cell rows are interleaved: cell (x, j) is at x * os + j, so
 // the running sums of all of them advance together in one vector.
 
-#ifndef XFONT__OVERSAMPLE // Define it before including this file to try another value (1 turns oversampling off)
+#ifndef XFONT__OVERSAMPLE   // Define it before including this file to try another value (1 turns oversampling off)
 #define XFONT__OVERSAMPLE 4 // Cell rows per pixel row
 #endif
 #ifndef XFONT__OVERSAMPLE_X // Cell columns per pixel (subpixel in LCD mode). Accumulation is exact along a row already
@@ -2074,7 +2085,11 @@ XFontStatus xfont_raster(
 
             // A quadratic strays at most |a - 2b + c| / 4 from its chord, and n equal steps of t divide that by n^2
             // Straight lines (control point halfway) need no sqrt
-            const float nf = (ddx == 0 && ddy == 0) ? 1 : ceilf(sqrtf(sqrtf(ddx * ddx / (float)(osx * osx) + ddy * ddy / (float)(os * os)) / (4 * XFONT__FLATNESS)));
+            const float nf = (ddx == 0 && ddy == 0)
+                                 ? 1
+                                 : ceilf(sqrtf(
+                                       sqrtf(ddx * ddx / (float)(osx * osx) + ddy * ddy / (float)(os * os)) /
+                                       (4 * XFONT__FLATNESS)));
             const int   n  = nf >= 1 ? (nf <= 64 ? (int)nf : 64) : 1; // NaN gives 1
             float       x0 = ax, y0 = ay;
             for (int i = 1; i <= n; i++)
