@@ -34,7 +34,8 @@ static void xarray_grow(void** arr, size_t stride, size_t nextcap)
     XARR_ASSERT(arr != NULL);
     XARR_ASSERT(stride > 0);
     XARR_ASSERT(nextcap > 0);
-    XARR_ASSERT((size_t)(*arr) % 16 == 0);
+    // malloc aligns to 2 * sizeof(size_t), the same as the header: 16 bytes on 64bit, 8 on wasm32
+    XARR_ASSERT((size_t)(*arr) % sizeof(struct xarray_header2) == 0);
     struct xarray_header2* head = (struct xarray_header2*)*arr;
     if (head != NULL)
     {
@@ -51,11 +52,7 @@ static void xarray_grow(void** arr, size_t stride, size_t nextcap)
         head->length = 0;
 
     head++;
-#ifdef __EMSCRIPTEN__ // 32bit platform
-    XARR_ASSERT((size_t)(head) % 8 == 0);
-#else
-    XARR_ASSERT((size_t)(head) % 16 == 0);
-#endif
+    XARR_ASSERT((size_t)(head) % sizeof(struct xarray_header2) == 0);
     *arr = head;
 }
 
